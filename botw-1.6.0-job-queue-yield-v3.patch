@@ -1,0 +1,138 @@
+diff --git a/games/totk/runtime/botw_pchtxt_sites.h b/games/totk/runtime/botw_pchtxt_sites.h
+index c26e7720..9bcc005c 100644
+--- a/games/totk/runtime/botw_pchtxt_sites.h
++++ b/games/totk/runtime/botw_pchtxt_sites.h
+@@ -279,6 +279,9 @@ static const PchtxtSite g_pchtxt_reserved[] = {
+     {0x12bb464, 0x4},
+     {0x12bb4b4, 0x4},
+     {0x12bb510, 0x4},
++    {0x12c0e54, 0x4},
++    {0x12c0e5c, 0x4},
++    {0x12c0e64, 0x4},
+     {0x12c1010, 0x4},
+     {0x12c1020, 0x4},
+     {0x134b12c, 0x4},
+diff --git a/games/totk/runtime/game_patches_botw.c b/games/totk/runtime/game_patches_botw.c
+index b974ddd0..3c77b69c 100644
+--- a/games/totk/runtime/game_patches_botw.c
++++ b/games/totk/runtime/game_patches_botw.c
+@@ -217,6 +217,63 @@ static uint32_t branch_to(uint64_t site, uint64_t target) {   /* b <target>, bot
+     if ((delta & 3) || delta < -(1 << 27) || delta >= (1 << 27)) runtime_fail("patch branch outside range");
+     return 0x14000000u | ((uint32_t)(delta >> 2) & 0x3ffffffu);
+ }
++#ifdef GAME_BOTW160
++/* The JobQueue lock's failed retries can keep all three virtual cores spinning.
++   Call the existing spin-wait gate only on a taken retry, before another
++   exclusive load. The successful store path never enters the gate. */
++static void patch_job_poll_yield(Module *m) {
++    const char *opt = getenv("MNG_BOTW160_JOB_POLL_YIELD");
++    if (!opt || strcmp(opt, "1") || ios_code()) return;
++
++    static const struct {
++        uint64_t site, retry;
++        uint32_t original, take;
++    } sites[] = {
++        {0x12c0e54, 0x12c0e4c, 0x54ffffc0, 0x54000040}, /* b.eq +8 */
++        {0x12c0e5c, 0x12c0e58, 0x35ffffee, 0x3500004e}, /* cbnz w14, +8 */
++        {0x12c0e64, 0x12c0e58, 0x35ffffae, 0x3500004e},
++    };
++    enum { N = sizeof sites / sizeof *sites, WORDS = 8 };
++    uint64_t stub = ((m->text_end + 15) & ~15ULL) + 0x2a0;
++    uint32_t veneers[N][WORDS];
++    if (m->text_end != 0x2129ba4 || stub + sizeof veneers > m->ro_off ||
++        runtime_keys[3] >= 4096 || (m->ngate && m->gates[0].ret < stub + sizeof veneers))
++        runtime_fail("BOTW 1.6.0 job poll gate layout mismatch");
++    for (size_t i = 0; i < sizeof veneers; i++)
++        if (m->base[stub + i]) runtime_fail("BOTW 1.6.0 job poll gate padding is in use");
++
++    Gate *gates = malloc((m->ngate + N) * sizeof *gates);
++    if (!gates) runtime_fail("BOTW 1.6.0 job poll gate allocation");
++    for (size_t i = 0; i < N; i++) {
++        uint32_t original;
++        memcpy(&original, m->base + sites[i].site, sizeof original);
++        if (original != sites[i].original) runtime_fail("BOTW 1.6.0 job poll instruction mismatch");
++        uint64_t at = stub + i * sizeof veneers[0];
++        uint32_t words[WORDS] = {
++            sites[i].take,
++            branch_to(at + 4, sites[i].site + 4),
++            0xa9bf7bfd, /* stp x29, x30, [sp, #-16]! */
++            0xd53bd07e, /* mrs x30, tpidrro_el0 */
++            0xf94003de | ((uint32_t)runtime_keys[3] << 10), /* ldr x30, [x30, #gate slot] */
++            0xd63f03c0, /* blr x30 */
++            0xa8c17bfd, /* ldp x29, x30, [sp], #16 */
++            branch_to(at + 28, sites[i].retry),
++        };
++        memcpy(veneers[i], words, sizeof words);
++        gates[i] = (Gate){.ret = at + 24, .original = 0x12c0e4c, .timer = 2, .arg = 0};
++    }
++    memcpy(gates + N, m->gates, m->ngate * sizeof *gates);
++    m->gates = gates;
++    m->ngate += N;
++    for (size_t i = 0; i < N; i++) {
++        uint64_t at = stub + i * sizeof veneers[0];
++        put_words(m, at, veneers[i], WORDS, "job poll gate");
++        put_word(m, sites[i].site, branch_to(sites[i].site, at), "job poll retry");
++    }
++    fprintf(stderr, "[botw] 1.6.0 JobQueue spin retries yield to waiting threads (v3)\n");
++}
++#endif
++
+ /* Particle emitters at any frame rate (TOTK_EMIT_WAIT=0: as shipped; Mac only; #2506). An emitter that emits by time
+    (1.9.0 main+0x4eb90, 1.6.0 main+0x1d5a990: x1 / x2 / x3 = its counter +0x48, saving +0x4c and interval +0x50, s0 = its
+    step) adds the step to the counter until the counter reaches the interval; on the frame after that it adds its rate to
+@@ -1757,6 +1814,7 @@ void runtime_game_patches(Module *m) {
+           fprintf(stderr, "[botw] exclusive loads with acquire: %u in the code, %u in the rewriter's patch area (TOTK_EXCL_ACQUIRE=0: as shipped)\n", t, p);
+       } else fprintf(stderr, "[botw] exclusive loads as shipped (TOTK_EXCL_ACQUIRE=0)\n"); }
+ #ifdef GAME_BOTW160
++    patch_job_poll_yield(m);
+     { void cdpoint_arm(Module *m); cdpoint_arm(m); }   /* TOTK_CDPOINT_TRACE (below, with the other brk diagnostics) */
+ #else
+     { void arrow_log_arm(Module *m); arrow_log_arm(m); }   /* TOTK_ARROW_LOG (below, with the other brk diagnostics) */
+diff --git a/shared/runtime/threads.c b/shared/runtime/threads.c
+index 62a75329..daf43071 100644
+--- a/shared/runtime/threads.c
++++ b/shared/runtime/threads.c
+@@ -2387,6 +2387,18 @@ static int spin_on(void) { static int v = -1; if (v < 0) { const char *e = geten
+ static uint64_t spin_handoff_ns(void) { static int64_t v = -1; if (v < 0) { const char *e = getenv("TOTK_SPIN_HANDOFF_US"); v = (e ? atoll(e) : 50) * 1000; } return (uint64_t)v; }
+ static __thread uint64_t sw_head, sw_t0, sw_last, sw_nsvc;
+ void runtime_spin_wait(unsigned module, uint64_t head) {
++#ifdef GAME_BOTW160
++    const int job_poll = module == 0 && head == 0x12c0e4c;
++    if (job_poll) {
++        /* This lock can retry millions of times. Batch the diagnostic counter
++           per thread so each retry does not bounce a shared cache line. */
++        static __thread unsigned job_passes;
++        if (++job_passes == 64) {
++            atomic_fetch_add_explicit(&g_spin_passes, job_passes, memory_order_relaxed);
++            job_passes = 0;
++        }
++    } else
++#endif
+     atomic_fetch_add_explicit(&g_spin_passes, 1, memory_order_relaxed);
+     if (!spin_on()) return;
+     thr_t *t = me_or_null(); if (!t || t->cur_core < 0) return;
+@@ -2394,6 +2406,24 @@ void runtime_spin_wait(unsigned module, uint64_t head) {
+     if (key != sw_head || t->nsvc != sw_nsvc || now - sw_last > SPIN_GAP_NS) { sw_head = key; sw_t0 = now; sw_nsvc = t->nsvc; }
+     sw_last = now;
+     if (now - sw_t0 < spin_handoff_ns() || !__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED)) return;   // a racy look: a waiter missed now is seen at the next pass
++#ifdef GAME_BOTW160
++    if (job_poll) {
++        pthread_mutex_lock(&G);
++        int core = t->cur_core;
++        const thr_t *waiter = g_core_wait;
++        while (waiter && !core_allowed(waiter, core)) waiter = waiter->cnext;
++        if (waiter) {
++            /* core_put grants the core to an eligible thread under G.
++               core_take blocks if we still need that core. */
++            core_put(t);
++            atomic_fetch_add_explicit(&g_spin_handoffs, 1, memory_order_relaxed);
++            core_take(t);
++        }
++        pthread_mutex_unlock(&G);
++        sw_t0 = sw_last = now_ns();
++        return;
++    }
++#endif
+     atomic_fetch_add_explicit(&g_spin_handoffs, 1, memory_order_relaxed);
+     int away = runtime_core_away();
+     sched_yield();
